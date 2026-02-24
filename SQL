@@ -1,0 +1,99 @@
+WITH combined_data AS (
+    SELECT
+        fb_ads.ad_date AS ad_date,
+        fb_ads.url_parameters AS url_parameters,
+        COALESCE(fb_ads.spend, 0) AS spend,
+        COALESCE(fb_ads.impressions, 0) AS impressions,
+        COALESCE(fb_ads.reach, 0) AS reach,
+        COALESCE(fb_ads.clicks, 0) AS clicks,
+        COALESCE(fb_ads.leads, 0) AS leads,
+        COALESCE(fb_ads.value, 0) AS value
+    FROM facebook_ads_basic_daily AS fb_ads
+    JOIN facebook_adset AS fb_adset
+        ON fb_ads.adset_id = fb_adset.adset_id
+    JOIN facebook_campaign AS fb_camp
+        ON fb_ads.campaign_id = fb_camp.campaign_id
+UNION ALL
+    SELECT
+        ga.ad_date,
+        ga.url_parameters,
+        COALESCE(ga.spend, 0) AS spend,
+        COALESCE(ga.impressions, 0) AS impressions,
+        COALESCE(ga.reach, 0) AS reach,
+        COALESCE(ga.clicks, 0) AS clicks,
+        COALESCE(ga.leads, 0) AS leads,
+        COALESCE(ga.value, 0) AS value
+    FROM google_ads_basic_daily AS ga
+),
+processed_data AS (
+    SELECT
+        ad_date,
+        url_parameters,
+        LOWER(NULLIF(SUBSTRING(url_parameters FROM 'utm_campaign=([^&]+)'),
+        'nan')) 
+        AS utm_campaign,
+        spend,
+        impressions,
+        reach,
+        clicks,
+        leads,
+        value
+    FROM combined_data
+),
+monthly_total AS (
+SELECT
+        date_trunc('month', ad_date)::date AS ad_month,
+        utm_campaign,
+        SUM(spend) AS total_cost,
+        SUM(impressions) AS total_impressions,
+        SUM(clicks) AS total_clicks,
+        SUM(value) AS conversion_value,
+        CASE WHEN SUM(impressions) > 0 THEN SUM(clicks)::float / SUM(impressions) ELSE 0 END AS ctr,
+        CASE WHEN SUM(clicks) > 0 THEN SUM(spend)::float / SUM(clicks) ELSE 0 END AS cpc,
+        CASE WHEN SUM(impressions) > 0 THEN (SUM(spend)::float / SUM(impressions)) * 1000 ELSE 0 END AS cpm,
+        CASE WHEN SUM(spend) > 0 THEN (SUM(value) - SUM(spend))::float / SUM(spend) ELSE 0 END AS romi
+    FROM processed_data
+    GROUP BY date_trunc('month', ad_date)::date, utm_campaign
+),
+monthly_lag AS (
+    SELECT
+        ad_month,
+        utm_campaign,
+        total_cost,
+        total_impressions,
+        total_clicks,
+        conversion_value,
+        ctr,
+        cpc,
+        cpm,
+        romi,
+        LAG(cpm) OVER (PARTITION BY utm_campaign ORDER BY ad_month) AS prev_cpm,
+        LAG(ctr) OVER (PARTITION BY utm_campaign ORDER BY ad_month) AS prev_ctr,
+        LAG(romi) OVER (PARTITION BY utm_campaign ORDER BY ad_month) AS prev_romi
+    FROM monthly_total
+)
+SELECT
+    ad_month,
+    utm_campaign,
+    total_cost,
+    total_impressions,
+    total_clicks,
+    conversion_value,
+    ctr,
+    cpc,
+    cpm,
+    romi,
+    CASE
+        WHEN prev_cpm IS NULL OR prev_cpm = 0 THEN NULL
+        ELSE ((cpm - prev_cpm) / prev_cpm) * 100
+    END AS pct_change_cpm,
+    CASE
+        WHEN prev_ctr IS NULL OR prev_ctr = 0 THEN NULL
+        ELSE ((ctr - prev_ctr) / prev_ctr) * 100
+    END AS pct_change_ctr,
+    CASE
+        WHEN prev_romi IS NULL OR prev_romi = 0 THEN NULL
+        ELSE ((romi - prev_romi) / prev_romi) * 100
+    END AS pct_change_romi
+FROM monthly_lag
+ORDER BY ad_month, utm_campaign; 
